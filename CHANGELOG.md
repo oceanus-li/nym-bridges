@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `ssh::accept` takes a new `guard` argument, held until the connection's socket is closed; callers that don't need it can pass `()`
+- **Breaking:** `PersistedServerConfig` has a new field, `per_ip_connection_limit`; code constructing it needs to set it
+- A transport with no `connection_limit` set is now capped at 2048 concurrent connections instead of being unlimited
+- The daemon now exits non-zero when it shuts down because every transport listener has exited, and both systemd units use `Restart=on-failure`
+
+### Added
+
+- `per_ip_connection_limit` caps concurrent connections from a single client IP across all transports (default 64)
+
+### Fixed
+
+- TLS and SSH handshakes now time out after 15 seconds, and a stalled SSH connection is closed rather than left open outside the connection limits
+- Running out of file descriptors no longer stops a TLS or SSH listener, and one transport failing no longer shuts down the others
+- The packaged systemd unit raises `LimitNOFILE` to 65536 and applies its restart limit
+
 ## [0.4.0] - 2026-11-23
 
 Renamed from 0.3.2 to 0.4.0: this release has a breaking config change (`block`, below),

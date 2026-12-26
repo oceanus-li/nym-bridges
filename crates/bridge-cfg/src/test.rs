@@ -158,6 +158,7 @@ fn adapt_existing_bridge_config() {
     };
     let bridge_config = PersistedServerConfig {
         public_ips: vec!["192.168.0.1".into(), "fe80::1".into()],
+        per_ip_connection_limit: Default::default(),
         forward: ForwardConfig {
             address: "[::1]:5000".parse().unwrap(),
         },
@@ -286,6 +287,7 @@ fn adapt_config_generates_keys_for_every_transport_kind() {
 
     let bridge_config = PersistedServerConfig {
         public_ips: vec!["192.168.0.1".into(), "fe80::1".into()],
+        per_ip_connection_limit: Default::default(),
         forward: ForwardConfig {
             address: "[::1]:5000".parse().unwrap(),
         },
@@ -368,6 +370,7 @@ fn document_mut() -> Result<()> {
     };
     let bridge_config = PersistedServerConfig {
         public_ips: vec!["192.168.0.1".into(), "fe80::1".into()],
+        per_ip_connection_limit: Default::default(),
         forward: ForwardConfig {
             address: "[::1]:5000".parse().unwrap(),
         },
@@ -506,6 +509,30 @@ fn refresh_static_keeps_ips_but_regenerates_client_params() -> Result<()> {
     assert_eq!(bridge_cfg.forward.address, "1.1.1.1:51822".parse().unwrap());
     assert!(client_params.contains("9.9.9.9:8443"));
     assert!(!client_params.contains("5.6.7.8"));
+    Ok(())
+}
+
+#[test]
+fn refresh_keeps_per_ip_connection_limit() -> Result<()> {
+    init_subscriber(None);
+    let tmp_dir = TempDir::new("bridges")?;
+    let (args, node_cfg_path) = generate_for_refresh(&tmp_dir)?;
+    let bridge_cfg_path = args.bridge_config_path_in.clone().unwrap();
+
+    // the operator sets a limit, then the node moves to a new IP so that refresh rewrites the file
+    let edited = format!(
+        "per_ip_connection_limit = 256\n{}",
+        std::fs::read_to_string(&bridge_cfg_path)?
+    );
+    std::fs::write(&bridge_cfg_path, edited)?;
+    let node_cfg = std::fs::read_to_string(&node_cfg_path)?.replace("1.1.1.1", "5.6.7.8");
+    std::fs::write(&node_cfg_path, node_cfg)?;
+
+    args.refresh_config_files()?;
+
+    let (bridge_cfg, _) = read_refresh_outputs(&args)?;
+    assert_eq!(bridge_cfg.public_ips, vec!["5.6.7.8", "2a01::1"]);
+    assert_eq!(bridge_cfg.per_ip_connection_limit, Some(256));
     Ok(())
 }
 

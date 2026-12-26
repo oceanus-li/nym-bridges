@@ -6,11 +6,9 @@ Documentation=man:nym-bridge(1)
 Wants=network-online.target
 After=network-online.target NetworkManager.service systemd-resolved.service
 
-# Rate-limit restarts to stop a crash-looping bridge from busy-looping. These MUST live in
-# [Unit]: systemd ignores StartLimit* in [Service] (logging "Unknown key ... in section
-# [Service]") and falls back to its 10s default, which with RestartSec=5 can never trip, so a
-# bridge that keeps failing would restart forever. The interval is kept well above
-# 5 x RestartSec so the burst can actually be reached.
+# Stop restarting a bridge that keeps crashing. These belong in [Unit]: in [Service] systemd
+# ignores StartLimitIntervalSec and uses its 10s default, within which restarts 5s apart never
+# reach the burst.
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -25,8 +23,7 @@ ExecStart=/usr/bin/nym-bridge --config /etc/nym/bridges.toml
 ExecStopPost=-+/usr/lib/nym-bridge/firewall-sync close
 Type=exec
 # on-failure (not on-abnormal) so a non-zero exit from an internal failure - e.g. every
-# transport listener dying - triggers a restart. A clean operator stop (SIGTERM from
-# `systemctl stop`, exit 0) is not a failure and is left stopped.
+# transport listener dying - triggers a restart. `systemctl stop` leaves it stopped.
 Restart=on-failure
 RestartSec=5
 User=nym

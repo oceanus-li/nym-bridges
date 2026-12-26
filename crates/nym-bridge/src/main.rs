@@ -45,15 +45,15 @@ fn pretty_build_info_static() -> &'static str {
     PRETTY_BUILD_INFORMATION.get_or_init(|| bin_info!().pretty_print())
 }
 
-/// Maximum time a peer is given to complete its transport handshake before being dropped.
+/// Maximum time a peer is given to complete its TLS or SSH handshake before being dropped.
 /// Without this, an unauthenticated peer can open a TCP connection and stall mid-handshake,
 /// tying up a task and a file descriptor indefinitely (a slowloris: the TLS/SSH accept paths
 /// otherwise have no pre-auth timeout).
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Cap on concurrent connections applied to a transport whose `connection_limit` is unset.
-/// Previously `None` meant "unlimited", which let a peer exhaust the process's file
-/// descriptors; operators can still raise or lower this via `connection_limit` in the config.
+/// Finite so that a flood cannot exhaust the process's file descriptors; operators can raise or
+/// lower it via `connection_limit` in the config.
 const DEFAULT_CONNECTION_LIMIT: usize = 2048;
 
 /// How long to back off after a transient `accept()` error before trying again, so the accept
@@ -64,9 +64,8 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 ///
 /// `ECONNABORTED`/`EINTR` are always recoverable. `EMFILE`(24)/`ENFILE`(23)/`ENOBUFS`(105) are
 /// resource-pressure errors (e.g. a slowloris exhausting file descriptors) that must degrade the
-/// listener gracefully instead of propagating up and cancelling the shared token, which would
-/// shut down *every* transport and exit the daemon. Errno values are matched directly because the
-/// standard library maps EMFILE/ENFILE to `ErrorKind::Uncategorized`.
+/// listener gracefully instead of stopping it for good. Errno values are matched directly because
+/// the standard library maps EMFILE/ENFILE to `ErrorKind::Uncategorized`.
 fn is_transient_accept_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
     matches!(
@@ -75,14 +74,14 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
     ) || matches!(e.raw_os_error(), Some(23) | Some(24) | Some(105))
 }
 
-/// Maximum concurrent connections allowed from a single source IP, across all transports.
-/// A flood from one address (e.g. an SSH password-guessing bot) can otherwise consume the whole
-/// `connection_limit` / file-descriptor budget on its own.
-const DEFAULT_PER_IP_LIMIT: usize = 64;
+/// Cap on concurrent connections from a single source IP, across all transports, applied when
+/// `per_ip_connection_limit` is unset. A flood from one address (e.g. an SSH password-guessing
+/// bot) can otherwise consume the whole `connection_limit` / file-descriptor budget on its own.
+const DEFAULT_PER_IP_CONNECTION_LIMIT: usize = 64;
 
-/// Tracks concurrent connections per source IP and refuses a peer once it exceeds
-/// [`DEFAULT_PER_IP_LIMIT`]. Shared across all transports; each accepted connection holds a
-/// [`PerIpGuard`] for its lifetime, and dropping the guard frees the slot.
+/// Tracks concurrent connections per source IP and refuses a peer already at the limit. Shared
+/// across all transports; each accepted connection holds a [`PerIpGuard`] for its lifetime, and
+/// dropping the guard frees the slot.
 #[derive(Clone)]
 struct PerIpLimiter {
     counts: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
@@ -90,10 +89,12 @@ struct PerIpLimiter {
 }
 
 impl PerIpLimiter {
-    fn new(max: usize) -> Self {
+    /// `limit` is the configured `per_ip_connection_limit`. As with `connection_limit`, 0 refuses
+    /// every connection.
+    fn new(limit: Option<usize>) -> Self {
         Self {
             counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            max,
+            max: limit.unwrap_or(DEFAULT_PER_IP_CONNECTION_LIMIT),
         }
     }
 
@@ -101,6 +102,10 @@ impl PerIpLimiter {
     /// one budget, matching the `block` comparison elsewhere). Returns `None` if the IP is already
     /// at the limit.
     fn try_acquire(&self, ip: IpAddr) -> Option<PerIpGuard> {
+        // Checked first so that refused peers never leave an entry in the map.
+        if self.max == 0 {
+            return None;
+        }
         let ip = ip.to_canonical();
         let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
         let count = counts.entry(ip).or_insert(0);
@@ -183,7 +188,7 @@ async fn main() -> Result<()> {
     // own task without cancelling the shared token, so one transport going down leaves the others
     // serving (see `wait_until_all_transports_exit`).
     info!("starting up");
-    let per_ip = PerIpLimiter::new(DEFAULT_PER_IP_LIMIT);
+    let per_ip = PerIpLimiter::new(config.per_ip_connection_limit);
     let mut transport_listeners = tokio::task::JoinSet::new();
     for transport_config in config.transports {
         let cloned_token = token.clone();
@@ -240,7 +245,7 @@ async fn main() -> Result<()> {
             false
         }
         _ = token.cancelled() => {
-            warn!("shutting down due to external cancellation");
+            warn!("shutting down due to internal error");
             true
         }
         _ = wait_until_all_transports_exit(&mut transport_listeners) => {
@@ -356,8 +361,7 @@ async fn launch_tls_listener(
                     Ok(pair) => pair,
                     Err(e) if is_transient_accept_error(&e) => {
                         // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
-                        // Back off and keep serving rather than propagating up, which would
-                        // cancel the shared token and shut down every transport.
+                        // Back off and keep serving: returning would stop this listener for good.
                         warn!("transient accept error on tls listener: {e}; backing off");
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
@@ -460,8 +464,7 @@ async fn launch_ssh_listener(
                     Ok(pair) => pair,
                     Err(e) if is_transient_accept_error(&e) => {
                         // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
-                        // Back off and keep serving rather than propagating up, which would
-                        // cancel the shared token and shut down every transport.
+                        // Back off and keep serving: returning would stop this listener for good.
                         warn!("transient accept error on ssh listener: {e}; backing off");
                         tokio::time::sleep(ACCEPT_BACKOFF).await;
                         continue;
@@ -670,4 +673,45 @@ async fn handle_quic_connection_inner(
     debug!("stats: {:?}", connection.stats());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn ip(addr: &str) -> IpAddr {
+        addr.parse().unwrap()
+    }
+
+    #[test]
+    fn per_ip_limiter_caps_each_ip_and_frees_slots_on_drop() {
+        let limiter = PerIpLimiter::new(Some(2));
+        let first = limiter.try_acquire(ip("192.0.2.1")).unwrap();
+        // the IPv4-mapped form of the same address shares its budget
+        let _second = limiter.try_acquire(ip("::ffff:192.0.2.1")).unwrap();
+        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
+        assert!(limiter.try_acquire(ip("192.0.2.2")).is_some());
+
+        drop(first);
+        assert!(limiter.try_acquire(ip("192.0.2.1")).is_some());
+    }
+
+    #[test]
+    fn per_ip_limiter_defaults_when_unset() {
+        let limiter = PerIpLimiter::new(None);
+        let guards: Vec<_> = (0..DEFAULT_PER_IP_CONNECTION_LIMIT)
+            .map(|_| limiter.try_acquire(ip("192.0.2.1")).unwrap())
+            .collect();
+        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
+
+        drop(guards);
+        assert!(limiter.counts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn per_ip_limiter_zero_refuses_everything() {
+        let limiter = PerIpLimiter::new(Some(0));
+        assert!(limiter.try_acquire(ip("192.0.2.1")).is_none());
+        assert!(limiter.counts.lock().unwrap().is_empty());
+    }
 }

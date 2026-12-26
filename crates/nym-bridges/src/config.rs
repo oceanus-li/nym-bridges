@@ -90,6 +90,10 @@ pub struct PersistedServerConfig {
     /// Set of public IPs that address the listening host (usually and Ipv4 and IPv6 pair)
     pub public_ips: Vec<String>,
 
+    /// Maximum number of concurrent connections to allow from a single client IP, counted across
+    /// all transports
+    pub per_ip_connection_limit: Option<usize>,
+
     /// Set of specifications for launching transport listeners.
     pub transports: Vec<TransportServerConfig>,
 }
@@ -249,6 +253,7 @@ mod test {
             },
             client_params_path: None,
             public_ips: vec!["192.168.0.1".into(), "fe80::1".into()],
+            per_ip_connection_limit: Default::default(),
             transports: vec![quic_cfg1.into(), tls_cfg1.into()],
         };
 
@@ -278,6 +283,30 @@ identity_key = "fditK5JfNM/88mLWd3ccbLasSrHA5dw1wj+/+1bfGWk="
 
         assert_eq!(cfg, parsed_cfg);
 
+        Ok(())
+    }
+
+    #[test]
+    fn per_ip_connection_limit() -> Result<()> {
+        let without_limit = r#"
+public_ips = []
+
+[forward]
+address = "[::1]:50001"
+
+[[transports]]
+transport_type = "tls_plain"
+
+[transports.args]
+listen = "[::]:4443"
+"#;
+
+        let cfg = PersistedServerConfig::parse(without_limit)?;
+        assert_eq!(cfg.per_ip_connection_limit, None);
+
+        let with_limit = format!("per_ip_connection_limit = 256\n{without_limit}");
+        let cfg = PersistedServerConfig::parse(with_limit)?;
+        assert_eq!(cfg.per_ip_connection_limit, Some(256));
         Ok(())
     }
 
@@ -386,6 +415,7 @@ listen = "[::]:4422"
             },
             client_params_path: None,
             public_ips: vec!["192.168.0.1".into(), "fe80::1".into()],
+            per_ip_connection_limit: Default::default(),
             transports: vec![quic_cfg1.into(), tls_cfg1.into(), ssh_cfg1.into()],
         };
 
@@ -464,6 +494,7 @@ listen = "[::]:4422"
             },
             client_params_path: None,
             public_ips: vec!["192.168.0.1".into()],
+            per_ip_connection_limit: Default::default(),
             transports,
         };
 

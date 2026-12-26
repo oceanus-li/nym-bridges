@@ -178,6 +178,10 @@ client_params_path = "/home/nym/.nym/nym-nodes/default-nym-node/config/client_br
 # Set of public IPs that address the listening host (usually and Ipv4 and IPv6 pair)
 public_ips = ["192.168.0.1", "fe80::1"]
 
+# Maximum number of concurrent connections to allow from a single client IP, counted across all
+# transports. Defaults to 64. Raise it if many clients share one address (e.g. behind a NAT).
+# per_ip_connection_limit = 64
+
 [forward]
 # Target address where client traffic will be forwarded.
 #
