@@ -18,7 +18,9 @@ StartLimitIntervalSec=30
 LimitNOFILE=65536
 ExecStart=/usr/local/bin/nym-bridge
 
-Restart=on-abnormal
+# on-failure so a non-zero exit (e.g. all transport listeners dying) triggers a restart;
+# on-abnormal would miss it. A clean operator stop is left stopped.
+Restart=on-failure
 RestartSec=2
 
 [Install]
