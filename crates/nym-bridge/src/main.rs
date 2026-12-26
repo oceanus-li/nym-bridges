@@ -8,7 +8,11 @@ use tracing::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 use nym_bridges::{
     config::{ForwardConfig, PersistedServerConfig, TransportServerConfig},
@@ -71,6 +75,71 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
     ) || matches!(e.raw_os_error(), Some(23) | Some(24) | Some(105))
 }
 
+/// Maximum concurrent connections allowed from a single source IP, across all transports.
+/// A flood from one address (e.g. an SSH password-guessing bot) can otherwise consume the whole
+/// `connection_limit` / file-descriptor budget on its own.
+const DEFAULT_PER_IP_LIMIT: usize = 64;
+
+/// Tracks concurrent connections per source IP and refuses a peer once it exceeds
+/// [`DEFAULT_PER_IP_LIMIT`]. Shared across all transports; each accepted connection holds a
+/// [`PerIpGuard`] for its lifetime, and dropping the guard frees the slot.
+#[derive(Clone)]
+struct PerIpLimiter {
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    max: usize,
+}
+
+impl PerIpLimiter {
+    fn new(max: usize) -> Self {
+        Self {
+            counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            max,
+        }
+    }
+
+    /// Reserve a slot for `ip` (canonicalized so an IPv4 peer and its IPv4-mapped IPv6 form share
+    /// one budget, matching the `block` comparison elsewhere). Returns `None` if the IP is already
+    /// at the limit.
+    fn try_acquire(&self, ip: IpAddr) -> Option<PerIpGuard> {
+        let ip = ip.to_canonical();
+        let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.max {
+            return None;
+        }
+        *count += 1;
+        Some(PerIpGuard {
+            counts: self.counts.clone(),
+            ip,
+        })
+    }
+}
+
+/// Releases a per-IP connection slot when dropped.
+struct PerIpGuard {
+    counts: Arc<std::sync::Mutex<std::collections::HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PerIpGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().expect("per-ip limiter mutex poisoned");
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// Completes once every transport listener task has finished (the set is empty). While at least
+/// one listener is still running this stays pending, so a single transport failing does not bring
+/// the daemon down -- only the loss of the last one does.
+async fn wait_until_all_transports_exit(set: &mut tokio::task::JoinSet<()>) {
+    while set.join_next().await.is_some() {}
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -94,38 +163,42 @@ async fn main() -> Result<()> {
     // Setup for graceful shutdown
     let token = CancellationToken::new();
 
-    // Launch the listener(s)
+    // Launch the listener(s). Each runs independently: a listener that fails logs and exits its
+    // own task without cancelling the shared token, so one transport going down leaves the others
+    // serving (see `wait_until_all_transports_exit`).
     info!("starting up");
+    let per_ip = PerIpLimiter::new(DEFAULT_PER_IP_LIMIT);
     let mut transport_listeners = tokio::task::JoinSet::new();
     for transport_config in config.transports {
         let cloned_token = token.clone();
         let fwd_config = config.forward.clone();
+        let per_ip = per_ip.clone();
 
         match transport_config {
             TransportServerConfig::QuicPlain(options) => {
-                transport_listeners.spawn(async {
-                    let err_token = cloned_token.clone();
-                    if let Err(e) = launch_quic_listener(cloned_token, fwd_config, options).await {
-                        error!("Quic Listener failed: {e}");
-                        err_token.cancel();
+                transport_listeners.spawn(async move {
+                    if let Err(e) =
+                        launch_quic_listener(cloned_token, fwd_config, options, per_ip).await
+                    {
+                        error!("quic listener failed: {e}");
                     }
                 });
             }
             TransportServerConfig::TlsPlain(options) => {
-                transport_listeners.spawn(async {
-                    let err_token = cloned_token.clone();
-                    if let Err(e) = launch_tls_listener(cloned_token, fwd_config, options).await {
-                        error!("TLS Listener failed: {e}");
-                        err_token.cancel();
+                transport_listeners.spawn(async move {
+                    if let Err(e) =
+                        launch_tls_listener(cloned_token, fwd_config, options, per_ip).await
+                    {
+                        error!("tls listener failed: {e}");
                     }
                 });
             }
             TransportServerConfig::SshPlain(options) => {
-                transport_listeners.spawn(async {
-                    let err_token = cloned_token.clone();
-                    if let Err(e) = launch_ssh_listener(cloned_token, fwd_config, options).await {
-                        error!("SSH Listener failed: {e}");
-                        err_token.cancel();
+                transport_listeners.spawn(async move {
+                    if let Err(e) =
+                        launch_ssh_listener(cloned_token, fwd_config, options, per_ip).await
+                    {
+                        error!("ssh listener failed: {e}");
                     }
                 });
             }
@@ -133,8 +206,11 @@ async fn main() -> Result<()> {
     }
 
     info!("local forward running, waiting for shutdown");
-    // If an interrupt signal is received cancel the original token
-    tokio::select! {
+    // ctrl_c is a clean, operator-initiated shutdown (exit 0). A cancelled token or every
+    // transport exiting on its own is an internal failure that must surface as a non-zero exit,
+    // so systemd's `Restart=on-failure` actually fires instead of the daemon looking like it
+    // stopped cleanly.
+    let internal_failure = tokio::select! {
         signal = signal::ctrl_c() => {
             match signal{
                 Ok(()) => {
@@ -145,15 +221,25 @@ async fn main() -> Result<()> {
                     panic!("Unable to listen for shutdown signal: {err}");
                 }
             }
+            false
         }
         _ = token.cancelled() => {
-            warn!("shutting down due to internal error");
+            warn!("shutting down due to external cancellation");
+            true
         }
-    }
+        _ = wait_until_all_transports_exit(&mut transport_listeners) => {
+            error!("all transport listeners have exited; nothing left to serve");
+            token.cancel();
+            true
+        }
+    };
 
-    // Wait for tasks to complete
+    // Wait for any remaining listener tasks to react to cancellation.
     transport_listeners.join_all().await;
 
+    if internal_failure {
+        anyhow::bail!("nym-bridge shutting down after an internal failure");
+    }
     Ok(())
 }
 
@@ -161,6 +247,7 @@ async fn launch_quic_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: quic::ServerConfig,
+    per_ip: PerIpLimiter,
 ) -> Result<()> {
     let endpoint = quic::create_endpoint(&options)?;
     let address = endpoint.local_addr()?;
@@ -198,9 +285,21 @@ async fn launch_quic_listener(
                             info!("requiring connection to validate its address");
                             conn.retry().unwrap();
                         } else {
-                            let session_cancel = token.clone();
                             let client_addr = conn.remote_address();
-                            tokio::spawn(handle_quic_connection(conn, client_addr, fwd_cfg.clone(), session_cancel));
+                            match per_ip.try_acquire(client_addr.ip()) {
+                                Some(ip_guard) => {
+                                    let session_cancel = token.clone();
+                                    let fwd = fwd_cfg.clone();
+                                    tokio::spawn(async move {
+                                        let _ip_guard = ip_guard;
+                                        handle_quic_connection(conn, client_addr, fwd, session_cancel).await;
+                                    });
+                                }
+                                None => {
+                                    info!("refusing due to per-ip connection limit");
+                                    conn.refuse();
+                                }
+                            }
                         }
 
                     }
@@ -215,6 +314,7 @@ async fn launch_tls_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: tls::ServerConfig,
+    per_ip: PerIpLimiter,
 ) -> Result<()> {
     let acceptor =
         tls::create_listener(&options).context("failed to initialize cryptographic config")?;
@@ -259,6 +359,11 @@ async fn launch_tls_listener(
                     continue;
                 }
 
+                let Some(ip_guard) = per_ip.try_acquire(address.ip()) else {
+                    info!("refusing due to per-ip connection limit");
+                    continue;
+                };
+
                 let acceptor = acceptor.clone();
                 let client_token = token.clone();
                 let fwd = fwd_cfg.clone();
@@ -287,6 +392,8 @@ async fn launch_tls_listener(
                     let session_cancel = client_token;
 
                     tokio::spawn(async move {
+                        // Hold the per-IP slot for the whole connection; released on drop.
+                        let _ip_guard = ip_guard;
                         handle_tls_connection(stream, address, fwd, session_cancel).await;
                         open_connections.fetch_sub(1, Ordering::Relaxed);
                     });
@@ -308,6 +415,7 @@ async fn launch_ssh_listener(
     token: CancellationToken,
     fwd_cfg: ForwardConfig,
     options: ssh::ServerConfig,
+    per_ip: PerIpLimiter,
 ) -> Result<()> {
     let config =
         ssh::create_listener(&options).context("failed to initialize cryptographic config")?;
@@ -357,6 +465,11 @@ async fn launch_ssh_listener(
                     continue;
                 }
 
+                let Some(ip_guard) = per_ip.try_acquire(address.ip()) else {
+                    info!("refusing due to per-ip connection limit");
+                    continue;
+                };
+
                 let config = config.clone();
                 let expected_username = expected_username.clone();
                 let client_token = token.clone();
@@ -365,6 +478,8 @@ async fn launch_ssh_listener(
                 open_connections.fetch_add(1, Ordering::Relaxed);
 
                 tokio::spawn(async move {
+                    // Hold the per-IP slot for the whole connection; released on drop.
+                    let _ip_guard = ip_guard;
                     match tokio::time::timeout(
                         HANDSHAKE_TIMEOUT,
                         ssh::accept(config, expected_username, expected_client_pubkey, stream),
