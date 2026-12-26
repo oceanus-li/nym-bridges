@@ -3,7 +3,9 @@ use std::os::fd::RawFd;
 use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -16,10 +18,12 @@ use russh::{
     Channel, ChannelId, ChannelOpenFailure, ChannelStream, MethodKind, MethodSet, Preferred, Pty,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::*;
 
 use crate::error::{Result, TransportError};
@@ -481,17 +485,96 @@ impl russh::server::Handler for ConnectionHandler {
     }
 }
 
+/// The server-side TCP stream handed to russh.
+///
+/// russh runs each session on a task of its own which [`accept`] has no way to abort, so the
+/// socket has to be shut off from the inside: once the token is cancelled every read and write
+/// fails, including ones already pending, which makes that task exit and drop the stream.
+///
+/// The stream also owns the caller's `guard`, so that it is dropped when (and only when) the
+/// socket is.
+struct AbortableStream<G> {
+    // Field order matters: the socket is closed before the guard is dropped.
+    stream: TcpStream,
+    // One per direction: the two halves can be pending at once, and each future holds one waker.
+    read_cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    write_cancelled: Pin<Box<WaitForCancellationFutureOwned>>,
+    _guard: G,
+}
+
+impl<G> AbortableStream<G> {
+    fn new(stream: TcpStream, token: CancellationToken, guard: G) -> Self {
+        Self {
+            stream,
+            read_cancelled: Box::pin(token.clone().cancelled_owned()),
+            write_cancelled: Box::pin(token.cancelled_owned()),
+            _guard: guard,
+        }
+    }
+
+    /// Fail if the token has been cancelled, otherwise arrange for `cx` to be woken when it is.
+    fn check_cancelled(
+        cancelled: &mut Pin<Box<WaitForCancellationFutureOwned>>,
+        cx: &mut Context<'_>,
+    ) -> std::io::Result<()> {
+        match cancelled.as_mut().poll(cx) {
+            Poll::Ready(()) => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            Poll::Pending => Ok(()),
+        }
+    }
+}
+
+impl<G: Unpin> AsyncRead for AbortableStream<G> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Self::check_cancelled(&mut this.read_cancelled, cx)?;
+        Pin::new(&mut this.stream).poll_read(cx, buf)
+    }
+}
+
+impl<G: Unpin> AsyncWrite for AbortableStream<G> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        Self::check_cancelled(&mut this.write_cancelled, cx)?;
+        Pin::new(&mut this.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        Self::check_cancelled(&mut this.write_cancelled, cx)?;
+        Pin::new(&mut this.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+    }
+}
+
 /// Perform the SSH handshake over an already-accepted TCP stream and wait for the client to open
 /// its (single) channel, returning it as a plain `AsyncRead + AsyncWrite` stream.
 ///
-/// The session's background message pump is spawned onto its own task since it must keep running
-/// for the lifetime of the connection to drive the returned stream's I/O; it exits on its own once
-/// the returned stream is dropped and the client disconnects.
-pub async fn accept(
+/// The session's background message pump runs on its own task since it must keep running for the
+/// lifetime of the connection to drive the returned stream's I/O. Once a channel has been
+/// returned, it ends when the client disconnects or the connection fails, which may be well after
+/// the returned stream has been dropped. If this future is dropped (e.g. by a handshake timeout)
+/// or fails before then, the connection is closed.
+///
+/// `guard` is held for as long as the socket is open and dropped along with it, so callers can use
+/// it to account for the connection.
+pub async fn accept<G: Send + Unpin + 'static>(
     config: Arc<russh::server::Config>,
     expected_username: String,
     expected_client_pubkey: VerifyingKey,
     stream: TcpStream,
+    guard: G,
 ) -> Result<ServerChannelStream> {
     let peer_addr = stream.peer_addr()?;
     let (channel_tx, channel_rx) = oneshot::channel();
@@ -501,6 +584,11 @@ pub async fn accept(
         expected_client_pubkey,
         peer_addr,
     };
+
+    // Cancels the token, closing the connection, unless disarmed below.
+    let token = CancellationToken::new();
+    let abort_on_drop = token.clone().drop_guard();
+    let stream = AbortableStream::new(stream, token, guard);
 
     let running = russh::server::run_stream(config, stream, handler).await?;
 
@@ -516,6 +604,9 @@ pub async fn accept(
     let channel = channel_rx
         .await
         .map_err(|_| TransportError::other("ssh session closed before a channel was opened"))?;
+
+    // The connection is established; from here on it lives until the session ends.
+    abort_on_drop.disarm();
 
     Ok(channel.into_stream())
 }

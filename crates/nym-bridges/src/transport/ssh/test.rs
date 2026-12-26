@@ -49,8 +49,14 @@ async fn spawn_test_server() -> (SocketAddr, String) {
             let config = config.clone();
             let expected_username = expected_username.clone();
             tokio::spawn(async move {
-                let Ok(mut chan_stream) =
-                    accept(config, expected_username, expected_client_pubkey, stream).await
+                let Ok(mut chan_stream) = accept(
+                    config,
+                    expected_username,
+                    expected_client_pubkey,
+                    stream,
+                    (),
+                )
+                .await
                 else {
                     return;
                 };
@@ -190,9 +196,15 @@ async fn client_server_handshake_and_echo() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let mut chan_stream = accept(config, expected_username, expected_client_pubkey, stream)
-            .await
-            .unwrap();
+        let mut chan_stream = accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await
+        .unwrap();
 
         let mut buf = [0u8; 5];
         chan_stream.read_exact(&mut buf).await.unwrap();
@@ -263,7 +275,14 @@ async fn client_rejects_mismatched_host_key() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let _ = accept(config, expected_username, expected_client_pubkey, stream).await;
+        let _ = accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await;
     });
 
     let client_opts = ClientOptions {
@@ -313,7 +332,14 @@ async fn client_rejects_mismatched_username() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let _ = accept(config, expected_username, expected_client_pubkey, stream).await;
+        let _ = accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await;
     });
 
     let client_opts = ClientOptions {
@@ -366,7 +392,14 @@ async fn client_rejects_mismatched_auth_key() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let _ = accept(config, expected_username, expected_client_pubkey, stream).await;
+        let _ = accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await;
     });
 
     // Client has its own, different auth key rather than the one the server expects.
@@ -541,7 +574,14 @@ async fn server_presents_configured_banner_as_ssh_id() {
     // observe it; the handshake itself will then stall and get dropped once the test ends.
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let _ = accept(config, expected_username, expected_client_pubkey, stream).await;
+        let _ = accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await;
     });
 
     let mut client_stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
@@ -637,7 +677,14 @@ async fn connection_survives_idle_lull_via_client_keepalives() {
 
     let server_task = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        accept(config, expected_username, expected_client_pubkey, stream).await
+        accept(
+            config,
+            expected_username,
+            expected_client_pubkey,
+            stream,
+            (),
+        )
+        .await
     });
 
     let mut client_config = build_client_config(None);
@@ -726,7 +773,14 @@ async fn server_honors_configured_expected_username() {
             let config = config.clone();
             let expected_username = expected_username.clone();
             tokio::spawn(async move {
-                let _ = accept(config, expected_username, expected_client_pubkey, stream).await;
+                let _ = accept(
+                    config,
+                    expected_username,
+                    expected_client_pubkey,
+                    stream,
+                    (),
+                )
+                .await;
             });
         }
     });
@@ -948,4 +1002,134 @@ fn configured_banner_is_used_verbatim() {
         }
         other => panic!("expected a Standard id, got {other:?}"),
     }
+}
+
+/// A server config, listener and expected client key for tests that drive [`accept`] directly.
+async fn bind_test_server() -> (
+    TcpListener,
+    ServerConfig,
+    Arc<russh::server::Config>,
+    VerifyingKey,
+) {
+    let server_cfg = ServerConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    }
+    .generate_config(&mut rand::rng());
+    let listener = TcpListener::bind(server_cfg.listen).await.unwrap();
+    let config = create_listener(&server_cfg).unwrap();
+    let pubkey = server_cfg.client_auth_pubkey().unwrap();
+    (listener, server_cfg, config, pubkey)
+}
+
+/// A client that completes its identification line and then stalls gets past `run_stream`, onto
+/// russh's own session task. Abandoning `accept` must still close the socket and release the guard.
+#[tokio::test]
+async fn abandoned_handshake_closes_socket_and_releases_guard() {
+    let (listener, server_cfg, config, pubkey) = bind_test_server().await;
+    let addr = listener.local_addr().unwrap();
+    // The receiver resolves (with an error) once the sender, used as the guard, is dropped.
+    let (guard, released) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            accept(
+                config,
+                server_cfg.expected_username(),
+                pubkey,
+                stream,
+                guard,
+            ),
+        )
+        .await
+        .is_err()
+    });
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(b"SSH-2.0-OpenSSH_9.6\r\n").await.unwrap();
+
+    // EOF and a reset are both fine; still being open is not.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buf = [0u8; 1024];
+        while matches!(client.read(&mut buf).await, Ok(n) if n > 0) {}
+    })
+    .await;
+    assert!(closed.is_ok(), "server left the stalled connection open");
+    assert!(server_task.await.unwrap(), "accept should have timed out");
+    tokio::time::timeout(Duration::from_secs(1), released)
+        .await
+        .expect("guard was not released")
+        .unwrap_err();
+}
+
+/// The handshake timeout must not affect an established session, and the guard must be held until
+/// the socket is closed, even if the channel stream has been dropped before then.
+#[tokio::test]
+async fn established_session_outlives_handshake_timeout_and_holds_guard() {
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    let (listener, server_cfg, config, pubkey) = bind_test_server().await;
+    let addr = listener.local_addr().unwrap();
+    let client_auth_key = server_cfg.client_auth_key.clone().unwrap();
+    let (guard, mut released) = oneshot::channel::<()>();
+
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(
+            TIMEOUT,
+            accept(
+                config,
+                server_cfg.expected_username(),
+                pubkey,
+                stream,
+                guard,
+            ),
+        )
+        .await
+        .expect("handshake timed out")
+        .expect("handshake failed")
+    });
+
+    let handle = connect_test_client(addr, &client_auth_key).await;
+    let mut client_stream = handle
+        .channel_open_session()
+        .await
+        .expect("plain session channel should be accepted")
+        .into_stream();
+    let mut server_stream = server_task.await.unwrap();
+
+    tokio::time::sleep(TIMEOUT + Duration::from_millis(200)).await;
+
+    let mut buf = [0u8; 5];
+    client_stream.write_all(b"hello").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server_stream.read_exact(&mut buf))
+        .await
+        .expect("session stopped carrying data")
+        .unwrap();
+    server_stream.write_all(&buf).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), client_stream.read_exact(&mut buf))
+        .await
+        .expect("session stopped carrying data")
+        .unwrap();
+    assert_eq!(&buf, b"hello");
+
+    // Dropping the server's channel stream doesn't close the connection while the client stays.
+    drop(server_stream);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "guard released while the socket is still open"
+    );
+
+    handle
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), released)
+        .await
+        .expect("guard was not released after the client disconnected")
+        .unwrap_err();
 }

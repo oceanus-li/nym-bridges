@@ -133,6 +133,22 @@ impl Drop for PerIpGuard {
     }
 }
 
+/// Counts one connection against a listener's `connection_limit` until dropped.
+struct OpenConnectionGuard(Arc<AtomicUsize>);
+
+impl OpenConnectionGuard {
+    fn new(open_connections: Arc<AtomicUsize>) -> Self {
+        open_connections.fetch_add(1, Ordering::Relaxed);
+        Self(open_connections)
+    }
+}
+
+impl Drop for OpenConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Completes once every transport listener task has finished (the set is empty). While at least
 /// one listener is still running this stays pending, so a single transport failing does not bring
 /// the daemon down -- only the loss of the last one does.
@@ -427,9 +443,8 @@ async fn launch_ssh_listener(
     let listener = tokio::net::TcpListener::bind(&options.listen).await?;
     tracing::info!("ssh transport listening on {}", &options.listen);
 
-    // Counted up on accept, down when the connection's task finishes. A panic inside the
-    // connection-handling task (none are known today - no unwrap/expect in that path) would
-    // leak one count permanently rather than double-free it; accepted as a known limitation.
+    // Counted up on accept, down when the connection's socket is dropped (see
+    // `OpenConnectionGuard`), which can be later than the end of its handling task.
     let open_connections = Arc::new(AtomicUsize::new(0));
 
     loop {
@@ -474,15 +489,20 @@ async fn launch_ssh_listener(
                 let expected_username = expected_username.clone();
                 let client_token = token.clone();
                 let fwd = fwd_cfg.clone();
-                let open_connections = open_connections.clone();
-                open_connections.fetch_add(1, Ordering::Relaxed);
+                // Both slots are handed to `ssh::accept`, which releases them when the socket is
+                // actually closed: the SSH session can outlive this task.
+                let slots = (ip_guard, OpenConnectionGuard::new(open_connections.clone()));
 
                 tokio::spawn(async move {
-                    // Hold the per-IP slot for the whole connection; released on drop.
-                    let _ip_guard = ip_guard;
                     match tokio::time::timeout(
                         HANDSHAKE_TIMEOUT,
-                        ssh::accept(config, expected_username, expected_client_pubkey, stream),
+                        ssh::accept(
+                            config,
+                            expected_username,
+                            expected_client_pubkey,
+                            stream,
+                            slots,
+                        ),
                     )
                     .await
                     {
@@ -501,7 +521,6 @@ async fn launch_ssh_listener(
                             warn!("ssh handshake timed out from {address}");
                         }
                     }
-                    open_connections.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         }
