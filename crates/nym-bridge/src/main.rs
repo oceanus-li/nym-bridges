@@ -8,7 +8,7 @@ use tracing::*;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use nym_bridges::{
     config::{ForwardConfig, PersistedServerConfig, TransportServerConfig},
@@ -39,6 +39,36 @@ static PRETTY_BUILD_INFORMATION: OnceLock<String> = OnceLock::new();
 // Helper for passing LONG_VERSION to clap
 fn pretty_build_info_static() -> &'static str {
     PRETTY_BUILD_INFORMATION.get_or_init(|| bin_info!().pretty_print())
+}
+
+/// Maximum time a peer is given to complete its transport handshake before being dropped.
+/// Without this, an unauthenticated peer can open a TCP connection and stall mid-handshake,
+/// tying up a task and a file descriptor indefinitely (a slowloris: the TLS/SSH accept paths
+/// otherwise have no pre-auth timeout).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Cap on concurrent connections applied to a transport whose `connection_limit` is unset.
+/// Previously `None` meant "unlimited", which let a peer exhaust the process's file
+/// descriptors; operators can still raise or lower this via `connection_limit` in the config.
+const DEFAULT_CONNECTION_LIMIT: usize = 2048;
+
+/// How long to back off after a transient `accept()` error before trying again, so the accept
+/// loop neither spins hot nor tears the listener down over recoverable resource pressure.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Classifies an `accept()` error as transient (recoverable) rather than fatal.
+///
+/// `ECONNABORTED`/`EINTR` are always recoverable. `EMFILE`(24)/`ENFILE`(23)/`ENOBUFS`(105) are
+/// resource-pressure errors (e.g. a slowloris exhausting file descriptors) that must degrade the
+/// listener gracefully instead of propagating up and cancelling the shared token, which would
+/// shut down *every* transport and exit the daemon. Errno values are matched directly because the
+/// standard library maps EMFILE/ENFILE to `ErrorKind::Uncategorized`.
+fn is_transient_accept_error(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+    ) || matches!(e.raw_os_error(), Some(23) | Some(24) | Some(105))
 }
 
 #[tokio::main]
@@ -149,9 +179,10 @@ async fn launch_quic_listener(
                 match r {
                     Some(conn)=> {
 
-                        if options
-                            .connection_limit
-                            .is_some_and(|n| endpoint.open_connections() >= n)
+                        if endpoint.open_connections()
+                            >= options
+                                .connection_limit
+                                .unwrap_or(DEFAULT_CONNECTION_LIMIT)
                         {
                             info!("refusing due to open connection limit");
                             conn.refuse();
@@ -205,11 +236,21 @@ async fn launch_tls_listener(
                 return Ok(())
             }
             res = listener.accept() => {
-                let (stream, address) = res?;
+                let (stream, address) = match res {
+                    Ok(pair) => pair,
+                    Err(e) if is_transient_accept_error(&e) => {
+                        // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
+                        // Back off and keep serving rather than propagating up, which would
+                        // cancel the shared token and shut down every transport.
+                        warn!("transient accept error on tls listener: {e}; backing off");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
-                if options
-                    .connection_limit
-                    .is_some_and(|n| open_connections.load(Ordering::Relaxed) >= n)
+                if open_connections.load(Ordering::Relaxed)
+                    >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
                 {
                     info!("refusing due to open connection limit");
                     continue;
@@ -225,10 +266,20 @@ async fn launch_tls_listener(
                 open_connections.fetch_add(1, Ordering::Relaxed);
 
                 let fut = async move {
-                    let stream = match acceptor.accept(stream).await {
-                        Ok(stream) => stream,
-                        Err(e) => {
+                    let stream = match tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        acceptor.accept(stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
                             warn!("tls handshake failed from {address}: {e}");
+                            open_connections.fetch_sub(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(_elapsed) => {
+                            warn!("tls handshake timed out from {address}");
                             open_connections.fetch_sub(1, Ordering::Relaxed);
                             return Ok(());
                         }
@@ -282,11 +333,21 @@ async fn launch_ssh_listener(
                 return Ok(())
             }
             res = listener.accept() => {
-                let (stream, address) = res?;
+                let (stream, address) = match res {
+                    Ok(pair) => pair,
+                    Err(e) if is_transient_accept_error(&e) => {
+                        // Recoverable resource pressure (e.g. fd exhaustion from a slowloris).
+                        // Back off and keep serving rather than propagating up, which would
+                        // cancel the shared token and shut down every transport.
+                        warn!("transient accept error on ssh listener: {e}; backing off");
+                        tokio::time::sleep(ACCEPT_BACKOFF).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
-                if options
-                    .connection_limit
-                    .is_some_and(|n| open_connections.load(Ordering::Relaxed) >= n)
+                if open_connections.load(Ordering::Relaxed)
+                    >= options.connection_limit.unwrap_or(DEFAULT_CONNECTION_LIMIT)
                 {
                     info!("refusing due to open connection limit");
                     continue;
@@ -304,15 +365,25 @@ async fn launch_ssh_listener(
                 open_connections.fetch_add(1, Ordering::Relaxed);
 
                 tokio::spawn(async move {
-                    match ssh::accept(config, expected_username, expected_client_pubkey, stream).await {
-                        Ok(chan_stream) => {
+                    match tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        ssh::accept(config, expected_username, expected_client_pubkey, stream),
+                    )
+                    .await
+                    {
+                        Ok(Ok(chan_stream)) => {
                             handle_ssh_connection(chan_stream, address, fwd, client_token).await;
                         }
-                        Err(err) => {
+                        Ok(Err(err)) => {
                             // `accept` can fail for reasons other than authentication (protocol
                             // errors, pre-auth timeouts) - the peer's IP is logged specifically
                             // for auth failures, in `ConnectionHandler`'s auth callbacks, not here.
                             warn!("ssh handshake failed: {err}");
+                        }
+                        Err(_elapsed) => {
+                            // Peer stalled mid-handshake past HANDSHAKE_TIMEOUT - drop it so it
+                            // can't hold a task/fd open indefinitely (slowloris).
+                            warn!("ssh handshake timed out from {address}");
                         }
                     }
                     open_connections.fetch_sub(1, Ordering::Relaxed);
